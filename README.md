@@ -1,11 +1,9 @@
 # Production-Grade Multi-Agent AI System
 
 Build a complete multi-agent AI system that runs entirely on your machine.
-No API keys, no cloud dependencies, no ongoing cost.
 
 This project is the companion code for the freeCodeCamp handbook:
 **How to Build a Local Multi-Agent AI System with LangGraph, MCP, and A2A**
-(link to be added once published)
 
 ---
 
@@ -57,7 +55,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full deep-dive.
 ## Requirements
 
 - Python 3.11+
-- [Ollama](https://ollama.com) installed and running
+- [Ollama](https://ollama.com) installed and running (Now OpenAI/Claude/Gemini supported)
 - Docker Desktop (for Langfuse observability, optional)
 - 16 GB RAM minimum, 32 GB recommended
 - 8 GB VRAM for `qwen2.5:7b` | 24 GB VRAM for `qwen2.5-coder:32b`
@@ -96,7 +94,7 @@ For the full system with A2A services and observability, see [Running all servic
 ## Project structure
 
 ```
-freecodecamp-multi-agent-ai-system/
+multi-agent-ai-learning-system/
 ├── src/
 │   ├── agents/                 # LangGraph agent nodes
 │   │   ├── curriculum_planner.py
@@ -242,22 +240,5 @@ Key toggles:
 
 Switching backends is a one-line env change — every agent (and the CrewAI Study Buddy and the DeepEval judge) routes through `src/llm/factory.py`.
 
----
 
-## Article
 
-This code is the companion to the freeCodeCamp handbook:
-**How to Build Production-Grade Multi-Agent AI Systems with LangGraph, MCP, A2A, and Ollama**
-
-The handbook explains every architectural decision, walks through each
-agent step by step, and covers the production patterns that make this
-system different from a basic tutorial.
-
----
-
-## Author
-
-**Sandeep Bharadwaj Mannapur**
-Lead Data and AI/ML Engineer with 15+ years in financial services and enterprise SaaS.
-
-[GitHub](https://github.com/sandeepmb) · [freeCodeCamp](https://www.freecodecamp.org/news/author/sandeep-mannapur/)
