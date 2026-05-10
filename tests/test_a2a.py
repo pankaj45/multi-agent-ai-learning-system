@@ -217,8 +217,8 @@ class TestIsQuizServiceAvailable:
 # Progress Coach A2A integration tests
 # ─────────────────────────────────────────────────────────────────────────────
 
-class TestProgressCoachA2ADelegation:
-    """Tests for the A2A delegation logic in Progress Coach."""
+class TestQuizGeneratorA2ADelegation:
+    """Tests for the A2A delegation logic in Quiz Generator."""
 
     def test_a2a_disabled_returns_none(self):
         """When USE_A2A=false, delegation should return None immediately."""
@@ -226,14 +226,14 @@ class TestProgressCoachA2ADelegation:
         from unittest.mock import patch
 
         with patch.dict(os.environ, {"USE_A2A_QUIZ": "false"}):
-            from agents.progress_coach import try_a2a_quiz_delegation
+            from agents.quiz_generator import try_a2a_quiz_delegation
             result = try_a2a_quiz_delegation("Topic", "Explanation", [])
             assert result is None
 
     @patch("a2a_services.a2a_client.is_quiz_service_available", return_value=False)
     def test_returns_none_when_service_unavailable(self, mock_available):
         """Returns None when quiz service is not reachable."""
-        from agents.progress_coach import try_a2a_quiz_delegation
+        from agents.quiz_generator import try_a2a_quiz_delegation
 
         result = try_a2a_quiz_delegation("Topic", "Explanation", [])
         assert result is None
@@ -244,7 +244,7 @@ class TestProgressCoachA2ADelegation:
         self, mock_delegate, mock_available
     ):
         """Returns A2A result dict when service is available."""
-        from agents.progress_coach import try_a2a_quiz_delegation
+        from agents.quiz_generator import try_a2a_quiz_delegation
 
         mock_delegate.return_value = {
             "status": "graded",
@@ -263,7 +263,7 @@ class TestProgressCoachA2ADelegation:
         self, mock_delegate, mock_available
     ):
         """Returns None when delegation returns an error."""
-        from agents.progress_coach import try_a2a_quiz_delegation
+        from agents.quiz_generator import try_a2a_quiz_delegation
 
         mock_delegate.return_value = {"error": "Service crashed"}
 

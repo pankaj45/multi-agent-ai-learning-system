@@ -28,7 +28,6 @@ Integration note:
 """
 
 import json
-import os
 
 from langchain_core.messages import (
     AIMessage,
@@ -37,23 +36,15 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.tools import tool
-from langchain_ollama import ChatOllama
 
 from graph.state import get_current_topic
+from llm.factory import build_llm
 from mcp_servers.filesystem_server import (
     list_study_files,
     read_study_file,
     search_notes,
 )
 from mcp_servers.memory_server import memory_get, memory_set
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Model configuration
-# ─────────────────────────────────────────────────────────────────────────────
-
-MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,6 +172,40 @@ and say "Your notes don't cover this specifically, but here's the concept:"
 # Tool execution
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _stream_llm_call(llm, messages) -> AIMessage:
+    """
+    Stream an LLM response, printing text tokens in real time.
+
+    Suppresses output for tool-calling turns (chunks that carry tool_call_chunks)
+    so only the final prose explanation is visible to the user.
+    Returns the assembled AIMessage.
+    """
+    chunks = []
+    printing = True   # optimistic: assume text response until we see tool_call_chunks
+    text_started = False
+
+    for chunk in llm.stream(messages):
+        chunks.append(chunk)
+        if getattr(chunk, "tool_call_chunks", None):
+            printing = False
+        if printing and chunk.content:
+            if not text_started:
+                print()
+            print(chunk.content, end="", flush=True)
+            text_started = True
+
+    if text_started:
+        print()
+
+    if not chunks:
+        raise RuntimeError("LLM returned no chunks")
+
+    response = chunks[0]
+    for c in chunks[1:]:
+        response = response + c
+    return response
+
+
 def execute_tool_call(tool_call: dict) -> str:
     """
     Execute a single tool call from the LLM and return the result as a string.
@@ -212,6 +237,22 @@ def execute_tool_call(tool_call: dict) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # The LangGraph node
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_text(content) -> str:
+    """Normalize AIMessage.content to a plain string.
+
+    Gemini (and some other providers) return content as a list of typed
+    blocks, e.g. [{"type": "text", "text": "..."}].  LangChain keeps that
+    structure intact on AIMessage.  Anything that needs a plain string
+    (logging, downstream string ops) must go through this helper.
+    """
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        )
+    return str(content)
+
 
 def explainer_node(state: dict) -> dict:
     """
@@ -245,14 +286,10 @@ def explainer_node(state: dict) -> dict:
     print(f"[Explainer] Description: {topic.description}")
 
     # ── Set up LLM with tool binding ──────────────────────────────────
-    # bind_tools() tells the LLM what tools are available.
+    # build_llm(tools=...) tells the LLM what tools are available.
     # The LLM receives the tool schemas (names, descriptions, arg types)
     # as part of the context and can request any of them.
-    llm = ChatOllama(
-        model=MODEL_NAME,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.3,   # Slightly higher than planner, explanations can be creative
-    ).bind_tools(EXPLAINER_TOOLS)
+    llm = build_llm(temperature=0.3, tools=EXPLAINER_TOOLS)
 
     # ── Build initial messages ────────────────────────────────────────
     messages = [
@@ -273,7 +310,7 @@ def explainer_node(state: dict) -> dict:
     for iteration in range(max_iterations):
         print(f"[Explainer] LLM call {iteration + 1}/{max_iterations}...")
         try:
-            response = llm.invoke(messages)
+            response = _stream_llm_call(llm, messages)
         except Exception as e:
             print(f"[Explainer] LLM call failed: {e}")
             return {
@@ -320,8 +357,8 @@ def explainer_node(state: dict) -> dict:
             "error": error_msg,
         }
 
-    explanation_length = len(final_response.content)
-    print(f"[Explainer] Explanation: {explanation_length} characters")
+    explanation_text = _extract_text(final_response.content)
+    print(f"[Explainer] Explanation: {len(explanation_text)} characters")
 
     return {
         "messages": messages,

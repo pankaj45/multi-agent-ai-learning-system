@@ -157,7 +157,8 @@ if __name__ == "__main__":
         description=(
             "Learning Accelerator: a four-agent study system that plans a "
             "curriculum, explains topics from your notes, quizzes you, and "
-            "adapts based on results. All inference runs locally via Ollama."
+            "adapts based on results. Backend chosen by LLM_MODEL "
+            "(default: ollama/qwen2.5:7b)."
         ),
         epilog=(
             "Examples:\n"

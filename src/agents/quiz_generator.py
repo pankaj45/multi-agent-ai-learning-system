@@ -22,18 +22,14 @@ Architecture pattern:
   the generator's style or vice versa.
 """
 
-import json
 import os
 from datetime import datetime, timezone
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
 
 from graph.state import QuizQuestion, QuizResult, get_current_topic
-
-
-MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+from llm.factory import build_llm
+from llm.schemas import GradeSchema, QuestionsSchema
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -51,16 +47,10 @@ Good questions require the student to:
   - Identify edge cases or common mistakes
   - Compare related concepts
 
-Return ONLY valid JSON with no prose or markdown:
-{{
-  "questions": [
-    {{
-      "question": "Clear, specific question text ending with ?",
-      "expected_answer": "Model answer in 1-3 sentences",
-      "difficulty": "easy|medium|hard"
-    }}
-  ]
-}}
+For each question, supply:
+  - question: clear, specific question text ending with ?
+  - expected_answer: a model answer in 1-3 sentences
+  - difficulty: one of "easy", "medium", "hard"
 
 Rules:
   - Include at least one question about a common mistake or gotcha
@@ -80,13 +70,11 @@ Grade the student's answer honestly. Be generous with partial credit:
   - Partially correct: 0.3-0.5
   - Fundamentally wrong: 0.0-0.2
 
-Return ONLY valid JSON with no prose or markdown:
-{{
-  "correct": true,
-  "score": 0.85,
-  "feedback": "One specific sentence of feedback",
-  "missing_concept": "Key concept missed, or empty string if answer is correct"
-}}
+Provide:
+  - correct: boolean (true if score >= 0.5)
+  - score: float between 0.0 and 1.0
+  - feedback: one specific sentence of feedback
+  - missing_concept: key concept missed, or empty string if answer is correct
 """
 
 
@@ -103,38 +91,28 @@ def generate_questions(topic: str, explanation: str, n: int = 3) -> list[dict]:
         List of question dicts with keys: question, expected_answer, difficulty.
         Falls back to one generic question if LLM output can't be parsed.
     """
-    llm = ChatOllama(
-        model=MODEL_NAME,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.4,   # Some creativity for varied questions
-        format="json",
-    )
+    llm = build_llm(temperature=0.4, structured_output=QuestionsSchema)
 
     prompt = GENERATION_PROMPT.format(n=n)
     try:
-        response = llm.invoke([
+        result = llm.invoke([
             SystemMessage(content=prompt),
             HumanMessage(content=f"Topic: {topic}\n\nExplanation:\n{explanation}"),
         ])
     except Exception as e:
         print(f"[Quiz Generator] LLM call failed during question generation: {e}")
-        # Return minimal fallback so the quiz can still run
+        # Fallback: one generic question so the quiz can still run
+        print("[Quiz Generator] Warning: using fallback question")
         return [{
-            "question": f"What is the main concept covered in {topic}?",
-            "expected_answer": "See your study notes for this topic.",
+            "question": f"In your own words, explain the key concept of {topic} and why it matters.",
+            "expected_answer": "A clear explanation demonstrating conceptual understanding.",
             "difficulty": "medium",
         }]
-    
-    try:
-        data = json.loads(response.content)
-        questions = data.get("questions", [])
-        if questions and isinstance(questions, list):
-            return questions
-    except (json.JSONDecodeError, KeyError):
-        pass
 
-    # Fallback: one generic question if parsing fails
-    print("[Quiz Generator] Warning: could not parse questions, using fallback")
+    if isinstance(result, QuestionsSchema) and result.questions:
+        return [q.model_dump() for q in result.questions]
+
+    print("[Quiz Generator] Warning: empty/invalid questions, using fallback")
     return [{
         "question": f"In your own words, explain the key concept of {topic} and why it matters.",
         "expected_answer": "A clear explanation demonstrating conceptual understanding.",
@@ -157,12 +135,7 @@ def grade_answer(question: str, expected: str, student_answer: str) -> dict:
         Returns a safe default if LLM output can't be parsed.
     """
     # Very low temperature, grading should be consistent and analytical
-    llm = ChatOllama(
-        model=MODEL_NAME,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.1,
-        format="json",
-    )
+    llm = build_llm(temperature=0.1, structured_output=GradeSchema)
 
     prompt = GRADING_PROMPT.format(
         question=question,
@@ -171,27 +144,84 @@ def grade_answer(question: str, expected: str, student_answer: str) -> dict:
     )
 
     try:
-        response = llm.invoke([HumanMessage(content=prompt)])
+        result = llm.invoke([HumanMessage(content=prompt)])
     except Exception as e:
         print(f"[Quiz Generator] LLM call failed during grading: {e}")
-        # Return partial credit so the session can continue
-        return {
-            "correct": False,
-            "score": 0.5,
-            "feedback": "Could not grade answer due to a connection error.",
-            "missing_concept": "",
-        }
-    
-    try:
-        return json.loads(response.content)
-    except json.JSONDecodeError:
-        # Safe default if grading fails
+        # Safe default so the session can continue
         return {
             "correct": False,
             "score": 0.0,
             "feedback": "Could not grade automatically, please review manually.",
             "missing_concept": "",
         }
+
+    if isinstance(result, GradeSchema):
+        return result.model_dump()
+
+    return {
+        "correct": False,
+        "score": 0.0,
+        "feedback": "Could not grade automatically, please review manually.",
+        "missing_concept": "",
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A2A delegation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def try_a2a_quiz_delegation(
+    topic: str,
+    explanation: str,
+    answers: list[str],
+    questions: list[dict] | None = None,
+) -> dict | None:
+    """
+    Attempt to grade answers via the A2A Quiz Service.
+
+    Called after questions have been generated and the student has
+    answered all of them. Passes the original questions to the service
+    so grading is always against the same questions the student saw.
+
+    Returns the full result dict on success, None if the service is
+    unavailable or returns an error (caller falls back to local grading).
+    """
+    use_a2a = os.getenv("USE_A2A_QUIZ", "true").lower() == "true"
+    if not use_a2a:
+        return None
+
+    quiz_service_url = os.getenv("QUIZ_SERVICE_URL", "http://localhost:9001")
+
+    try:
+        from a2a_services.a2a_client import delegate_quiz_task, is_quiz_service_available
+
+        if not is_quiz_service_available(quiz_service_url):
+            print("[Quiz Generator] A2A service unavailable, grading locally")
+            return None
+
+        print("[Quiz Generator] Delegating grading to A2A service...")
+        result = delegate_quiz_task(
+            topic=topic,
+            explanation=explanation,
+            answers=answers,
+            questions=questions,
+            quiz_service_url=quiz_service_url,
+        )
+
+        if "error" in result or result.get("status") != "graded":
+            print(f"[Quiz Generator] A2A grading failed: "
+                  f"{result.get('error', result.get('status'))}")
+            return None
+
+        print(f"[Quiz Generator] A2A grading complete: "
+              f"score={result.get('score', 0):.0%}")
+        return result
+
+    except ImportError:
+        return None
+    except Exception as e:
+        print(f"[Quiz Generator] A2A error: {e}")
+        return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -202,12 +232,9 @@ def run_quiz(topic: str, explanation: str) -> QuizResult:
     """
     Run a complete interactive quiz on a topic.
 
-    Generates questions, collects answers via input(), grades each,
-    and returns a QuizResult.
-
-    The same generate_questions and grade_answer functions back the A2A
-    service wrapper in src/a2a_services/quiz_service.py. The quiz logic
-    is identical; only how answers are collected changes.
+    Generates questions, collects all answers via input(), then grades
+    them — preferring the A2A Quiz Service and falling back to the local
+    grade_answer() LLM if the service is unavailable.
 
     Args:
         topic:       The topic being quizzed.
@@ -222,49 +249,69 @@ def run_quiz(topic: str, explanation: str) -> QuizResult:
     print("Answer each question in your own words. Press Enter to submit.\n")
 
     questions_data = generate_questions(topic, explanation, n=3)
+
+    # ── Collect all answers before grading ───────────────────────────
+    user_answers = []
+    for i, q_data in enumerate(questions_data, 1):
+        difficulty = q_data.get("difficulty", "medium")
+        print(f"Question {i} [{difficulty}]: {q_data['question']}")
+        answer = input("Your answer: ").strip() or "(no answer provided)"
+        user_answers.append(answer)
+        print()
+
+    # ── Grade: A2A service first, local LLM as fallback ──────────────
+    print("Grading...")
+    a2a_result = try_a2a_quiz_delegation(
+        topic, explanation, user_answers, questions_data
+    )
+
     graded_questions = []
     total_score = 0.0
-    weak_areas = []
 
-    for i, q_data in enumerate(questions_data, 1):
-        question_text = q_data["question"]
-        expected = q_data["expected_answer"]
-        difficulty = q_data.get("difficulty", "medium")
+    if a2a_result and a2a_result.get("graded_questions"):
+        weak_areas = a2a_result.get("weak_areas", [])
+        for q_data, user_answer, graded in zip(
+            questions_data, user_answers, a2a_result["graded_questions"]
+        ):
+            score = float(graded.get("score", 0.0))
+            correct = bool(graded.get("correct", False))
+            feedback = graded.get("feedback", "")
+            total_score += score
+            status = "✓" if correct else "✗"
+            print(f"{status} Score: {score:.0%}, {feedback}")
+            graded_questions.append(QuizQuestion(
+                question=q_data["question"],
+                expected_answer=q_data["expected_answer"],
+                user_answer=user_answer,
+                correct=correct,
+                feedback=feedback,
+                score=score,
+            ))
+    else:
+        weak_areas = []
+        for q_data, user_answer in zip(questions_data, user_answers):
+            grade = grade_answer(
+                q_data["question"], q_data["expected_answer"], user_answer
+            )
+            score = float(grade.get("score", 0.0))
+            correct = bool(grade.get("correct", False))
+            feedback = grade.get("feedback", "")
+            missing = grade.get("missing_concept", "")
+            total_score += score
+            if missing:
+                weak_areas.append(missing)
+            status = "✓" if correct else "✗"
+            print(f"{status} Score: {score:.0%}, {feedback}")
+            graded_questions.append(QuizQuestion(
+                question=q_data["question"],
+                expected_answer=q_data["expected_answer"],
+                user_answer=user_answer,
+                correct=correct,
+                feedback=feedback,
+                score=score,
+            ))
 
-        print(f"Question {i} [{difficulty}]: {question_text}")
-        user_answer = input("Your answer: ").strip()
-
-        # Handle empty answers
-        if not user_answer:
-            user_answer = "(no answer provided)"
-
-        print("Grading...")
-        grade = grade_answer(question_text, expected, user_answer)
-
-        score = float(grade.get("score", 0.0))
-        correct = bool(grade.get("correct", False))
-        feedback = grade.get("feedback", "")
-        missing = grade.get("missing_concept", "")
-
-        total_score += score
-
-        # Show result
-        status = "✓" if correct else "✗"
-        print(f"{status} Score: {score:.0%}, {feedback}\n")
-
-        if missing:
-            weak_areas.append(missing)
-
-        graded_questions.append(QuizQuestion(
-            question=question_text,
-            expected_answer=expected,
-            user_answer=user_answer,
-            correct=correct,
-            feedback=feedback,
-            score=score,
-        ))
-
-    # Calculate overall score
+    print()
     avg_score = total_score / len(questions_data) if questions_data else 0.0
     correct_count = sum(1 for q in graded_questions if q.correct)
 

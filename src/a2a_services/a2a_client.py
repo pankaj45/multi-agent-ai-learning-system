@@ -56,13 +56,12 @@ def send_task(
     """
     Submit a task to an A2A agent and return the result.
 
-    Constructs a JSON-RPC 2.0 tasks/send request, sends it,
-    and extracts the result text from the response envelope.
+    Uses the A2A SDK's current JSON-RPC method (message/send) mounted at "/".
 
     Args:
         base_url:     Agent base URL.
         message_text: JSON string payload for the task.
-        task_id:      Optional task ID (auto-generated if not provided).
+        task_id:      Unused, kept for call-site compatibility.
         timeout:      Seconds to wait before giving up.
 
     Returns:
@@ -71,40 +70,40 @@ def send_task(
     payload = {
         "jsonrpc": "2.0",
         "id":      1,
-        "method":  "tasks/send",
+        "method":  "message/send",
         "params": {
-            "id":      task_id or str(uuid.uuid4()),
             "message": {
-                "role":  "user",
-                "parts": [{"type": "text", "text": message_text}],
+                "kind":       "message",
+                "message_id": str(uuid.uuid4()),
+                "role":       "user",
+                "parts":      [{"kind": "text", "text": message_text}],
             },
         },
     }
 
-    url = f"{base_url.rstrip('/')}/tasks/send"
+    # A2A SDK mounts the JSON-RPC handler at the root path ("/")
+    url = base_url.rstrip('/') + '/'
     try:
         response = httpx.post(url, json=payload, timeout=timeout)
         response.raise_for_status()
         data = response.json()
 
-        # Extract text from the A2A response envelope
-        # Structure: result.artifacts[0].parts[0].text
         result = data.get("result", {})
-        artifacts = result.get("artifacts", [])
-        if artifacts:
-            for part in artifacts[0].get("parts", []):
-                if part.get("type") == "text":
+
+        # Current SDK: executor emits a Message; aggregator returns it directly.
+        # result has kind="message" and a top-level "parts" list.
+        if result.get("kind") == "message":
+            for part in result.get("parts", []):
+                if part.get("kind") == "text" or part.get("type") == "text":
                     try:
                         return json.loads(part["text"])
                     except json.JSONDecodeError:
                         return {"text": part["text"]}
 
-        # Fallback: check status message
-        status = result.get("status", {})
-        if status:
-            msg = status.get("message", {})
-            for part in msg.get("parts", []):
-                if part.get("type") == "text":
+        # Fallback: Task response with artifacts
+        for artifact in result.get("artifacts", []):
+            for part in artifact.get("parts", []):
+                if part.get("kind") == "text" or part.get("type") == "text":
                     try:
                         return json.loads(part["text"])
                     except json.JSONDecodeError:
@@ -124,19 +123,22 @@ def delegate_quiz_task(
     topic: str,
     explanation: str,
     answers: list[str] | None = None,
+    questions: list[dict] | None = None,
     quiz_service_url: str = QUIZ_SERVICE_URL,
 ) -> dict:
     """
     High-level helper: delegate a quiz task to the Quiz A2A service.
-
-    This is the function the Progress Coach calls. It handles all the
-    A2A protocol details, JSON-RPC envelope, response parsing, errors.
 
     Args:
         topic:            Topic to quiz on.
         explanation:      The Explainer's output (context for question gen).
         answers:          Optional list of pre-collected answers.
                           If None or empty, service returns questions only.
+        questions:        Optional list of pre-generated question dicts.
+                          When provided the service skips generation and
+                          grades answers against these exact questions,
+                          ensuring grading is consistent with what the
+                          student actually saw.
         quiz_service_url: URL of the Quiz A2A service.
 
     Returns:
@@ -151,6 +153,7 @@ def delegate_quiz_task(
         "topic":       topic,
         "explanation": explanation,
         "answers":     answers or [],
+        "questions":   questions or [],
     })
 
     return send_task(quiz_service_url, payload)

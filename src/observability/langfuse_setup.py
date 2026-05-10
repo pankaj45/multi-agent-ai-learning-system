@@ -65,7 +65,10 @@ def get_langfuse_handler(session_id: str, user_id: str = "local"):
             # traces from this tutorial vs other projects
             tags=["learning-accelerator", "local-inference"],
             metadata={
-                "model": os.getenv("OLLAMA_MODEL", "qwen2.5:7b"),
+                "model": os.getenv(
+                    "LLM_MODEL",
+                    f"ollama/{os.getenv('OLLAMA_MODEL', 'qwen2.5:7b')}",
+                ),
                 "framework": "langgraph",
             },
         )

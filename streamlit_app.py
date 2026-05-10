@@ -73,7 +73,7 @@ def init_state():
         "roadmap": None,
         "current_topic_index": 0,
         "quiz_questions": [],
-        "current_question_idx": 0,
+        "collected_answers": [],
         "graded_answers": [],
         "current_quiz_missing_concepts": [],
         "quiz_results": [],
@@ -107,22 +107,28 @@ def get_roadmap() -> StudyRoadmap | None:
     return r
 
 
+def _extract_text(content) -> str:
+    """Normalize AIMessage.content to a plain string.
+
+    Gemini returns content as a list of typed blocks, e.g.
+    [{"type": "text", "text": "..."}]. st.markdown() needs a plain string.
+    """
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        )
+    return str(content)
+
+
 def extract_explanation(messages: list) -> str:
     """Get the Explainer's final response, last AIMessage with no tool calls."""
     from langchain_core.messages import AIMessage
     for msg in reversed(messages):
         if isinstance(msg, AIMessage) and msg.content and not getattr(msg, "tool_calls", None):
-            return msg.content
+            return _extract_text(msg.content)
     return ""
 
-
-def extract_coaching(messages: list) -> str:
-    """Get the latest coaching message."""
-    from langchain_core.messages import AIMessage
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content:
-            return msg.content
-    return ""
 
 
 def get_topic_info(result: dict, idx: int):
@@ -137,6 +143,55 @@ def get_topic_info(result: dict, idx: int):
         desc = topic.description if hasattr(topic, "description") else topic.get("description", "")
         return title, desc
     return "", ""
+
+
+def _grade_answers(
+    questions: list[dict],
+    answers: list[str],
+    topic: str,
+    explanation: str,
+) -> list[QuizQuestion]:
+    """
+    Grade all quiz answers in one batch.
+
+    Tries the A2A quiz service first (same path as the terminal CLI).
+    Falls back to local grade_answer() per question if unavailable.
+    Side-effect: populates st.session_state.current_quiz_missing_concepts.
+    """
+    from agents.quiz_generator import try_a2a_quiz_delegation
+
+    a2a_result = try_a2a_quiz_delegation(topic, explanation, answers, questions)
+
+    if a2a_result and a2a_result.get("graded_questions"):
+        st.session_state.current_quiz_missing_concepts = a2a_result.get("weak_areas", [])
+        return [
+            QuizQuestion(
+                question=q["question"],
+                expected_answer=q["expected_answer"],
+                user_answer=ans,
+                correct=bool(g.get("correct", False)),
+                feedback=g.get("feedback", ""),
+                score=float(g.get("score", 0.0)),
+            )
+            for q, ans, g in zip(questions, answers, a2a_result["graded_questions"])
+        ]
+
+    # Local fallback — mirrors run_quiz() behaviour
+    result = []
+    for q, ans in zip(questions, answers):
+        grade = grade_answer(q["question"], q["expected_answer"], ans)
+        missing = grade.get("missing_concept", "").strip()
+        if missing:
+            st.session_state.current_quiz_missing_concepts.append(missing)
+        result.append(QuizQuestion(
+            question=q["question"],
+            expected_answer=q["expected_answer"],
+            user_answer=ans,
+            correct=bool(grade.get("correct", False)),
+            feedback=grade.get("feedback", ""),
+            score=float(grade.get("score", 0.0)),
+        ))
+    return result
 
 
 def new_session():
@@ -220,7 +275,7 @@ def approve_roadmap(approved: bool):
         questions = generate_questions(title, explanation, n=3)
 
     st.session_state.quiz_questions = questions
-    st.session_state.current_question_idx = 0
+    st.session_state.collected_answers = []
     st.session_state.graded_answers = []
     st.session_state.current_quiz_missing_concepts = []
 
@@ -259,10 +314,8 @@ def advance_after_quiz(quiz_result: QuizResult):
     with st.spinner("Getting coaching feedback..."):
         result = ui_graph.invoke(None, config=config)
 
-    # Extract coaching from messages
     messages = result.get("messages", [])
-    coaching = extract_coaching(messages)
-    st.session_state.coaching_message = coaching
+    st.session_state.coaching_message = result.get("coaching_summary", "")
 
     # Update accumulated state
     st.session_state.quiz_results = result.get("quiz_results", existing + [quiz_result])
@@ -292,7 +345,7 @@ def advance_after_quiz(quiz_result: QuizResult):
         questions = generate_questions(title, explanation, n=3)
 
     st.session_state.quiz_questions = questions
-    st.session_state.current_question_idx = 0
+    st.session_state.collected_answers = []
     st.session_state.graded_answers = []
     st.session_state.current_quiz_missing_concepts = []
 
@@ -306,7 +359,7 @@ def screen_goal_input():
     st.markdown(
         "Enter a learning goal and the system will build a personalised "
         "study plan, explain each topic using your notes, and quiz you "
-        "as you go, all running locally with Ollama."
+        "as you go. Backend chosen by LLM_MODEL (default: ollama/qwen2.5:7b)."
     )
 
     with st.form("goal_form"):
@@ -399,36 +452,33 @@ def screen_explaining():
 
 def screen_quizzing():
     questions = st.session_state.quiz_questions
-    q_idx = st.session_state.current_question_idx
     total_q = len(questions)
+    collected = st.session_state.collected_answers   # raw answer strings
+    graded = st.session_state.graded_answers         # QuizQuestion objects
+    q_idx = len(collected)                           # next question to answer
+
     rm = get_roadmap()
     total_topics = len(rm.topics) if rm else 1
     topic_idx = st.session_state.current_topic_index
 
     st.progress(topic_idx / total_topics, text=f"Topic {topic_idx + 1} of {total_topics}")
-    if total_q > 0:
-        st.progress(q_idx / total_q, text=f"Question {q_idx + 1} of {total_q}")
-
     st.title(f"🧠 Quiz: {st.session_state.topic_title}")
     st.markdown("---")
 
-    # Show already-graded answers
-    for i, graded in enumerate(st.session_state.graded_answers):
-        status = "✅" if graded.correct else "❌"
-        with st.expander(f"{status} Q{i+1}: {graded.question[:80]}...", expanded=False):
-            st.markdown(f"**Your answer:** {graded.user_answer}")
-            st.markdown(f"**Score:** {graded.score:.0%}")
-            st.markdown(f"**Feedback:** {graded.feedback}")
-
-    # Current question
+    # ── Phase 1: Collect answers (no grading yet) ─────────────────────
     if q_idx < total_q:
+        st.progress(q_idx / total_q, text=f"Question {q_idx + 1} of {total_q}")
+
+        # Show already-answered questions (without grades — grading is batch)
+        for i, (q, ans) in enumerate(zip(questions, collected)):
+            with st.expander(f"Q{i + 1}: {q['question'][:80]}...", expanded=False):
+                st.markdown(f"**Your answer:** {ans}")
+
         q = questions[q_idx]
-        question_text = q.get("question", "")
-        difficulty = q.get("difficulty", "medium")
+        st.markdown(f"**Question {q_idx + 1} [{q.get('difficulty', 'medium')}]:**")
+        st.markdown(q["question"])
 
-        st.markdown(f"**Question {q_idx + 1} [{difficulty}]:**")
-        st.markdown(question_text)
-
+        is_last = q_idx == total_q - 1
         with st.form(f"answer_form_{q_idx}"):
             answer = st.text_area(
                 "Your answer:",
@@ -436,42 +486,37 @@ def screen_quizzing():
                 height=120,
                 key=f"answer_input_{q_idx}",
             )
-            submitted = st.form_submit_button("Submit Answer →", type="primary")
+            label = "Submit & Finish →" if is_last else "Next Question →"
+            submitted = st.form_submit_button(label, type="primary")
 
         if submitted:
             user_answer = answer.strip() or "(no answer provided)"
-            expected = q.get("expected_answer", "")
-
-            with st.spinner("Grading your answer..."):
-                grade = grade_answer(question_text, expected, user_answer)
-
-            graded_q = QuizQuestion(
-                question=question_text,
-                expected_answer=expected,
-                user_answer=user_answer,
-                correct=bool(grade.get("correct", False)),
-                feedback=grade.get("feedback", ""),
-                score=float(grade.get("score", 0.0)),
-            )
-            st.session_state.graded_answers.append(graded_q)
-            # Capture the LLM's identified missing concept (short topic-area phrase)
-            # rather than the full feedback sentence, so the "Topics to Revisit"
-            # list in screen_complete shows useful labels.
-            missing = grade.get("missing_concept", "").strip()
-            if missing:
-                st.session_state.current_quiz_missing_concepts.append(missing)
-            st.session_state.current_question_idx = q_idx + 1
+            st.session_state.collected_answers = collected + [user_answer]
             st.rerun()
 
+    # ── Phase 2: All answers in — grade in batch ──────────────────────
+    elif not graded:
+        with st.spinner("Grading your answers..."):
+            st.session_state.graded_answers = _grade_answers(
+                questions,
+                collected,
+                st.session_state.topic_title,
+                st.session_state.explanation,
+            )
+        st.rerun()
+
+    # ── Phase 3: Show results and continue ────────────────────────────
     else:
-        # All questions done
+        for i, g in enumerate(graded):
+            status = "✅" if g.correct else "❌"
+            with st.expander(f"{status} Q{i + 1}: {g.question[:80]}...", expanded=True):
+                st.markdown(f"**Your answer:** {g.user_answer}")
+                st.markdown(f"**Score:** {g.score:.0%}")
+                st.markdown(f"**Feedback:** {g.feedback}")
+
         st.markdown("---")
-        graded = st.session_state.graded_answers
-        avg_score = sum(q.score for q in graded) / len(graded) if graded else 0.0
-        # Deduplicated list of identified weak areas across all questions in this quiz
-        weak_areas = list(dict.fromkeys(
-            st.session_state.current_quiz_missing_concepts
-        ))
+        avg_score = sum(g.score for g in graded) / len(graded) if graded else 0.0
+        weak_areas = list(dict.fromkeys(st.session_state.current_quiz_missing_concepts))
 
         st.success("✅ Quiz complete!")
         st.metric("Your score", f"{avg_score:.0%}")

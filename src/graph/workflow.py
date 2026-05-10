@@ -21,6 +21,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
@@ -29,7 +30,11 @@ from agents.explainer import explainer_node
 from agents.human_approval import human_approval_node
 from agents.progress_coach import progress_coach_node
 from agents.quiz_generator import quiz_generator_node
-from graph.state import AgentState, session_is_complete
+from graph.state import AgentState, StudyRoadmap, Topic, session_is_complete
+
+# Tell LangGraph's msgpack deserializer that our custom dataclasses are trusted.
+# Without this, every checkpoint load emits "Deserializing unregistered type" warnings.
+_SERDE = JsonPlusSerializer(allowed_msgpack_modules=[Topic, StudyRoadmap])
 
 # Note: LangGraph deserializes dataclasses from SQLite checkpoints as plain
 # dicts. All state accessor functions in graph/state.py handle both dict and
@@ -132,7 +137,7 @@ def build_graph(db_path: str = "data/checkpoints.db", interrupt_before: list | N
     # The checkpointer must stay open for the life of the process.
     # graph is a module-level variable that outlives build_graph().
     conn = sqlite3.connect(db_path, check_same_thread=False)
-    checkpointer = SqliteSaver(conn)
+    checkpointer = SqliteSaver(conn, serde=_SERDE)
     
     return builder.compile(
         checkpointer=checkpointer,

@@ -15,32 +15,26 @@ import os
 from datetime import datetime, timezone
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
 
 from graph.state import QuizResult, StudyRoadmap, get_latest_quiz_result
+from llm.factory import build_llm
+from llm.schemas import CoachingSchema
 from mcp_servers.memory_server import memory_set
 
 
-MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 PASS_THRESHOLD = 0.5
-
-# A2A service URL, read from env so it's configurable
-QUIZ_SERVICE_URL = os.getenv("QUIZ_SERVICE_URL", "http://localhost:9001")
 
 
 COACHING_PROMPT = """You are an encouraging learning coach reviewing a student's quiz results.
 
-Provide a brief, warm coaching message (2-3 sentences max) based on:
+Provide a brief, warm coaching message based on:
   - The topic studied
   - Their score (0.0 = 0%, 1.0 = 100%)
   - Any weak areas identified
 
-Return ONLY valid JSON:
-{{
-  "summary": "2-3 sentence encouraging summary",
-  "encouragement": "One short motivational sentence for next steps"
-}}
+Produce two fields:
+  - summary: 2-3 sentence encouraging summary
+  - encouragement: one short motivational sentence for next steps
 
 Be specific, reference the topic and any weak areas by name.
 Never be discouraging. A low score means "more practice needed", not "you failed."
@@ -49,12 +43,7 @@ Never be discouraging. A low score means "more practice needed", not "you failed
 
 def get_coaching_message(topic: str, score: float, weak_areas: list[str]) -> dict:
     """Ask the LLM for a personalised coaching message."""
-    llm = ChatOllama(
-        model=MODEL_NAME,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.4,
-        format="json",
-    )
+    llm = build_llm(temperature=0.4, structured_output=CoachingSchema)
 
     context = {
         "topic":         topic,
@@ -63,7 +52,7 @@ def get_coaching_message(topic: str, score: float, weak_areas: list[str]) -> dic
     }
 
     try:
-        response = llm.invoke([
+        result = llm.invoke([
             SystemMessage(content=COACHING_PROMPT),
             HumanMessage(content=json.dumps(context)),
         ])
@@ -74,62 +63,14 @@ def get_coaching_message(topic: str, score: float, weak_areas: list[str]) -> dic
             "encouragement": "Every topic builds on the last.",
         }
 
-    try:
-        return json.loads(response.content)
-    except json.JSONDecodeError:
-        return {
-            "summary":      f"You scored {score:.0%} on {topic}.",
-            "encouragement": "Keep going, every topic builds on the last!",
-        }
+    if isinstance(result, CoachingSchema):
+        return result.model_dump()
 
+    return {
+        "summary":      f"You scored {score:.0%} on {topic}.",
+        "encouragement": "Keep going, every topic builds on the last!",
+    }
 
-def try_a2a_quiz_delegation(
-    topic: str,
-    explanation: str,
-    answers: list[str],
-) -> dict | None:
-    """
-    Attempt to delegate quiz grading to the A2A Quiz Service.
-
-    Returns the grading result dict if successful, None if the
-    service is unavailable or returns an error.
-
-    The Progress Coach calls this first. If it returns None,
-    the coach falls back to local quiz generation.
-    """
-    # Read at call time, not module load time (fixes test timing bug)
-    use_a2a = os.getenv("USE_A2A_QUIZ", "true").lower() == "true"
-    if not use_a2a:
-        return None
-
-    try:
-        from a2a_services.a2a_client import delegate_quiz_task, is_quiz_service_available
-
-        if not is_quiz_service_available(QUIZ_SERVICE_URL):
-            print("[Progress Coach] Quiz A2A service not available at "
-                  f"{QUIZ_SERVICE_URL}, using local quiz generator")
-            return None
-
-        print(f"[Progress Coach] Delegating quiz to A2A service: {QUIZ_SERVICE_URL}")
-        result = delegate_quiz_task(
-            topic=topic,
-            explanation=explanation,
-            answers=answers,
-            quiz_service_url=QUIZ_SERVICE_URL,
-        )
-
-        if "error" in result:
-            print(f"[Progress Coach] A2A delegation failed: {result['error']}")
-            return None
-
-        print(f"[Progress Coach] A2A quiz complete: score={result.get('score', 0):.0%}")
-        return result
-
-    except ImportError:
-        return None
-    except Exception as e:
-        print(f"[Progress Coach] A2A error: {e}")
-        return None
 
 
 def try_study_buddy_assistance(
@@ -293,5 +234,6 @@ def progress_coach_node(state: dict) -> dict:
         "roadmap":               roadmap,
         "current_topic_index":   next_idx,
         "messages":              [AIMessage(content=coaching["summary"])],
+        "coaching_summary":      coaching["summary"],
         "error":                 None,
     }

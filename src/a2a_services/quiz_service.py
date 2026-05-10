@@ -25,10 +25,14 @@ Submit a task:
 import asyncio
 import json
 import sys
+import uuid
 from pathlib import Path
 
 # Ensure src/ is on path when running as script
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from dotenv import load_dotenv
+load_dotenv()
 
 import uvicorn
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -125,29 +129,29 @@ class QuizAgentExecutor(AgentExecutor):
         """Process an incoming quiz task."""
 
         # ── Parse request ─────────────────────────────────────────────
-        request_text = ""
-        for part in context.current_request.params.message.parts:
-            if isinstance(part, TextPart):
-                request_text += part.text
-
+        request_text = context.get_user_input()
         try:
             request_data = json.loads(request_text)
         except json.JSONDecodeError:
-            # If it's not JSON, treat the whole thing as a topic
             request_data = {"topic": request_text, "explanation": ""}
 
         topic = request_data.get("topic", "General Knowledge")
         explanation = request_data.get("explanation", "")
         provided_answers = request_data.get("answers", [])
+        provided_questions = request_data.get("questions", [])
 
         print(f"[Quiz A2A] Task received: topic='{topic}', "
               f"answers_provided={len(provided_answers)}")
 
-        # ── Generate questions ────────────────────────────────────────
-        # Run in thread pool since it's a synchronous blocking call
-        questions_data = await asyncio.to_thread(
-            generate_questions, topic, explanation, 3
-        )
+        # ── Generate or reuse questions ───────────────────────────────
+        # Use caller-provided questions when available so grading is
+        # always against the exact questions the student was shown.
+        if provided_questions:
+            questions_data = provided_questions
+        else:
+            questions_data = await asyncio.to_thread(
+                generate_questions, topic, explanation, 3
+            )
 
         if not provided_answers:
             # No answers provided, return questions only
@@ -203,6 +207,7 @@ class QuizAgentExecutor(AgentExecutor):
         await event_queue.enqueue_event(
             Message(
                 role="agent",
+                message_id=str(uuid.uuid4()),
                 parts=[TextPart(text=json.dumps(result, indent=2))],
             )
         )

@@ -41,33 +41,28 @@ import pytest
 
 def get_judge_model():
     """
-    Get the DeepEval judge model configured for local Ollama.
+    Get the DeepEval judge model from the project's LLM factory.
 
-    Uses LiteLLM under the hood to connect to Ollama's OpenAI-compatible API.
+    Resolves whichever backend `LLM_MODEL` points at (default: ollama/qwen2.5:7b).
     Returns None if deepeval is not installed.
     """
     try:
         from deepeval.models import DeepEvalBaseLLM
-        from langchain_ollama import ChatOllama
 
-        class OllamaJudge(DeepEvalBaseLLM):
-            """
-            Custom judge model using local Ollama.
+        from llm.factory import build_llm
 
-            DeepEval supports custom models via the DeepEvalBaseLLM interface.
-            We wrap ChatOllama to provide the judge capabilities.
-            """
+        class LLMJudge(DeepEvalBaseLLM):
+            """Custom judge model that delegates to the project's LLM factory."""
 
             def __init__(self):
-                self.model_name = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-                self.base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+                self.model_uri = os.getenv(
+                    "LLM_MODEL",
+                    f"ollama/{os.getenv('OLLAMA_MODEL', 'qwen2.5:7b')}",
+                )
 
             def load_model(self):
-                return ChatOllama(
-                    model=self.model_name,
-                    base_url=self.base_url,
-                    temperature=0.0,  # Deterministic for evaluation
-                )
+                # Deterministic for evaluation
+                return build_llm(temperature=0.0)
 
             def generate(self, prompt: str) -> str:
                 model = self.load_model()
@@ -78,9 +73,9 @@ def get_judge_model():
                 return self.generate(prompt)
 
             def get_model_name(self) -> str:
-                return f"ollama/{self.model_name}"
+                return self.model_uri
 
-        return OllamaJudge()
+        return LLMJudge()
     except ImportError:
         return None
 

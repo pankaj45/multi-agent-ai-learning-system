@@ -263,6 +263,13 @@ class AgentState(TypedDict):
     # Passed to MCP filesystem tools.
     study_materials_path: str
 
+    # ── Progress Coach output ─────────────────────────────────────────
+    # Coaching summary from the most recent Progress Coach run.
+    # Stored separately from `messages` so the Streamlit UI can read it
+    # directly without scanning through all accumulated messages (where
+    # the Explainer's newer AIMessage would shadow it).
+    coaching_summary: str
+
     # ── Error handling ────────────────────────────────────────────────
     # If a node fails, it writes the error message here instead of
     # raising an exception. The graph routes to an error handler node.
@@ -312,6 +319,7 @@ def initial_state(
         "quiz_results": [],                 # No quizzes yet
         "weak_areas": [],                   # No weak areas identified yet
         "study_materials_path": study_materials_path,
+        "coaching_summary": "",             # No coaching yet
         "error": None,                      # No errors
     }
 

@@ -22,7 +22,15 @@ Agent Card:
 
 import asyncio
 import json
-import os
+import sys
+import uuid
+from pathlib import Path
+
+# Ensure src/ is on path when running as script
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from dotenv import load_dotenv
+load_dotenv()
 
 import uvicorn
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -37,13 +45,11 @@ from a2a.types import (
     Message,
     TextPart,
 )
-from crewai import Agent, Crew, LLM, Process, Task
+from crewai import Agent, Crew, Process, Task
 from crewai.tools import BaseTool
 from pydantic import BaseModel, Field
 
-
-MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+from llm.factory import build_crewai_llm
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -128,11 +134,8 @@ def build_study_buddy_crew(
     """
     topic_analyser = TopicAnalyserTool()
 
-    # Configure CrewAI to use Ollama
-    llm = LLM(
-        model=f"ollama/{MODEL_NAME}",
-        base_url=OLLAMA_BASE_URL,
-    )
+    # Backend chosen by the LLM_MODEL env var (LiteLLM-style URI).
+    llm = build_crewai_llm()
 
     study_buddy_agent = Agent(
         role="Study Buddy",
@@ -244,11 +247,7 @@ class StudyBuddyExecutor(AgentExecutor):
         """Handle an incoming A2A study assistance task."""
 
         # ── Parse request ─────────────────────────────────────────────
-        request_text = ""
-        for part in context.current_request.params.message.parts:
-            if isinstance(part, TextPart):
-                request_text += part.text
-
+        request_text = context.get_user_input()
         try:
             request_data = json.loads(request_text)
         except json.JSONDecodeError:
@@ -300,6 +299,7 @@ class StudyBuddyExecutor(AgentExecutor):
         await event_queue.enqueue_event(
             Message(
                 role="agent",
+                message_id=str(uuid.uuid4()),
                 parts=[TextPart(text=json.dumps(result, indent=2))],
             )
         )

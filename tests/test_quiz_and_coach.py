@@ -15,7 +15,6 @@ parsing functions, not the full inference loop.
 Run: python -m pytest tests/test_quiz_and_coach.py -v
 """
 
-import json
 import pytest
 from unittest.mock import patch, MagicMock
 from langchain_core.messages import AIMessage
@@ -32,6 +31,7 @@ from graph.state import (
 from agents.quiz_generator import generate_questions, grade_answer
 from agents.progress_coach import progress_coach_node, PASS_THRESHOLD
 from graph.workflow import route_after_coach
+from llm.schemas import GradeSchema, QuestionSchema, QuestionsSchema
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -39,52 +39,50 @@ from graph.workflow import route_after_coach
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestGenerateQuestions:
-    """Tests for question generation, validates fallback and parsing."""
+    """Tests for question generation, validates the structured-output path."""
 
-    def _make_valid_json(self, n=3) -> str:
-        questions = [
-            {
-                "question": f"Question {i}?",
-                "expected_answer": f"Answer {i}",
-                "difficulty": "medium",
-            }
-            for i in range(n)
-        ]
-        return json.dumps({"questions": questions})
+    def _make_questions_schema(self, n=3) -> QuestionsSchema:
+        return QuestionsSchema(
+            questions=[
+                QuestionSchema(
+                    question=f"Question {i}?",
+                    expected_answer=f"Answer {i}",
+                    difficulty="medium",
+                )
+                for i in range(n)
+            ]
+        )
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_returns_questions_from_valid_json(self, mock_ollama):
-        """Valid LLM JSON response should return a list of questions."""
+    @patch("agents.quiz_generator.build_llm")
+    def test_returns_questions_from_structured_output(self, mock_build):
+        """A populated QuestionsSchema should be returned as a list of dicts."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content=self._make_valid_json(3))
-        mock_ollama.return_value.bind_tools = MagicMock(return_value=mock_llm)
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = self._make_questions_schema(3)
+        mock_build.return_value = mock_llm
 
         result = generate_questions("Closures", "explanation text", n=3)
         assert isinstance(result, list)
         assert len(result) == 3
         assert result[0]["question"] == "Question 0?"
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_fallback_on_invalid_json(self, mock_ollama):
-        """Invalid JSON should return one fallback question, not raise."""
+    @patch("agents.quiz_generator.build_llm")
+    def test_fallback_when_llm_raises(self, mock_build):
+        """Connection or parse error should return one fallback question, not raise."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content="this is not json {{{")
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.side_effect = RuntimeError("connection refused")
+        mock_build.return_value = mock_llm
 
         result = generate_questions("Closures", "explanation", n=3)
         assert isinstance(result, list)
         assert len(result) == 1
         assert "Closures" in result[0]["question"]
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_fallback_on_missing_questions_key(self, mock_ollama):
-        """JSON without 'questions' key should return fallback."""
+    @patch("agents.quiz_generator.build_llm")
+    def test_fallback_when_llm_returns_unexpected_type(self, mock_build):
+        """If the runnable returns something other than QuestionsSchema, use fallback."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(
-            content=json.dumps({"something_else": []})
-        )
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = {"something_else": []}
+        mock_build.return_value = mock_llm
 
         result = generate_questions("Topic", "explanation", n=2)
         assert len(result) == 1  # fallback
@@ -93,30 +91,29 @@ class TestGenerateQuestions:
 class TestGradeAnswer:
     """Tests for the grading function."""
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_returns_grade_dict_from_valid_json(self, mock_ollama):
-        """Valid grading JSON should return dict with expected keys."""
-        grade_json = json.dumps({
-            "correct": True,
-            "score": 0.85,
-            "feedback": "Good understanding shown.",
-            "missing_concept": "",
-        })
+    @patch("agents.quiz_generator.build_llm")
+    def test_returns_grade_dict_from_structured_output(self, mock_build):
+        """A populated GradeSchema should be returned as a dict."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content=grade_json)
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = GradeSchema(
+            correct=True,
+            score=0.85,
+            feedback="Good understanding shown.",
+            missing_concept="",
+        )
+        mock_build.return_value = mock_llm
 
         result = grade_answer("What is a closure?", "A function capturing...", "My answer")
         assert result["correct"] is True
         assert result["score"] == 0.85
         assert "feedback" in result
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_safe_default_on_invalid_json(self, mock_ollama):
-        """Invalid grading JSON should return safe default, not raise."""
+    @patch("agents.quiz_generator.build_llm")
+    def test_safe_default_when_llm_raises(self, mock_build):
+        """LLM error should return safe default, not raise."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content="not json")
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.side_effect = RuntimeError("structured output parse failed")
+        mock_build.return_value = mock_llm
 
         result = grade_answer("Q?", "Expected", "Student answer")
         assert "correct" in result

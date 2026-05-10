@@ -45,7 +45,7 @@ compliance training, customer support onboarding, and engineering ramp-up.
 | Orchestration | LangGraph 1.1.0 | Stateful agent graph with checkpointing |
 | Tool integration | MCP (mcp 1.26.0) | Standardised agent-to-tool protocol |
 | Agent coordination | A2A (a2a-sdk 0.3.25) | Cross-framework agent-to-agent protocol |
-| Local inference | Ollama | LLM serving at localhost:11434 |
+| Inference | Ollama / Anthropic / OpenAI | Backend chosen by `LLM_MODEL` env var |
 | Cross-framework | CrewAI 1.13.0 | Study Buddy agent (called via A2A) |
 | Observability | Langfuse 4.0.1 | Full trace of every agent and LLM call |
 | Evaluation | DeepEval 3.9.1 | LLM-as-judge quality metrics |
@@ -232,10 +232,15 @@ See `.env.example` for all available settings.
 Key toggles:
 | Variable | Default | Effect |
 |---|---|---|
-| `OLLAMA_MODEL` | `qwen2.5:7b` | Model for all agents |
+| `LLM_MODEL` | `ollama/qwen2.5:7b` | LiteLLM-style URI: `ollama/<m>`, `anthropic/<m>`, or `openai/<m>` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server (only used for `ollama/...` URIs) |
+| `ANTHROPIC_API_KEY` | _(unset)_ | Required for `anthropic/...` URIs |
+| `OPENAI_API_KEY` | _(unset)_ | Required for `openai/...` URIs |
 | `USE_A2A_QUIZ` | `true` | Route quiz tasks to A2A service |
 | `USE_STUDY_BUDDY` | `true` | Call CrewAI Study Buddy for low scores |
 | `CHECKPOINT_DB` | `data/checkpoints.db` | SQLite path for checkpoints |
+
+Switching backends is a one-line env change — every agent (and the CrewAI Study Buddy and the DeepEval judge) routes through `src/llm/factory.py`.
 
 ---
 

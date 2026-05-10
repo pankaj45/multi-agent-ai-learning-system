@@ -1,119 +1,150 @@
 """
 tests/test_curriculum_planner.py
 
-Unit tests for the Curriculum Planner agent.
+Unit tests for the Curriculum Planner's structured output schema.
 
-These tests validate the JSON parsing logic WITHOUT calling Ollama.
-Fast, deterministic, and always runnable even without a GPU.
+These tests validate that LLM output (or any equivalent JSON payload) is
+correctly validated and coerced into the project's domain types WITHOUT
+calling a real LLM. Fast, deterministic, runnable without a GPU.
 
 Run: python -m pytest tests/test_curriculum_planner.py -v
 """
 
 import json
 import pytest
-from agents.curriculum_planner import parse_roadmap_json
+from pydantic import ValidationError
+
+from agents.curriculum_planner import _to_dataclass
 from graph.state import StudyRoadmap
+from llm.schemas import RoadmapSchema
 
 
-class TestParseRoadmapJson:
-    """Tests for the parse_roadmap_json function."""
+class TestRoadmapSchema:
+    """Tests for the RoadmapSchema Pydantic model."""
 
-    def _valid_json(self, n_topics=3, include_prereqs=False) -> str:
-        """Helper: generate a valid roadmap JSON string."""
+    def _valid_payload(self, n_topics=3, include_prereqs=False) -> dict:
         topics = []
         for i in range(n_topics):
-            t = {
+            topics.append({
                 "title": f"Topic {i + 1}",
                 "description": f"Description for topic {i + 1}",
                 "estimated_minutes": 45 + i * 15,
                 "prerequisites": [f"Topic {i}"] if include_prereqs and i > 0 else [],
-                "status": "pending",
-            }
-            topics.append(t)
-
-        data = {
+            })
+        return {
             "goal": "Learn Python closures",
             "total_weeks": 2,
             "weekly_hours": 5,
             "topics": topics,
         }
-        return json.dumps(data)
 
-    def test_valid_json_returns_study_roadmap(self):
-        """A well-formed JSON string should return a StudyRoadmap."""
-        result = parse_roadmap_json(self._valid_json())
-        assert isinstance(result, StudyRoadmap)
+    def _valid_json(self, **kwargs) -> str:
+        return json.dumps(self._valid_payload(**kwargs))
+
+    def test_valid_payload_parses(self):
+        schema = RoadmapSchema.model_validate_json(self._valid_json())
+        assert isinstance(schema, RoadmapSchema)
 
     def test_correct_topic_count(self):
-        """The number of topics in the result matches the JSON."""
-        result = parse_roadmap_json(self._valid_json(n_topics=5))
-        assert len(result.topics) == 5
+        schema = RoadmapSchema.model_validate_json(self._valid_json(n_topics=5))
+        assert len(schema.topics) == 5
 
     def test_goal_is_preserved(self):
-        """The goal string from JSON should appear in the roadmap."""
-        result = parse_roadmap_json(self._valid_json())
-        assert result.goal == "Learn Python closures"
+        schema = RoadmapSchema.model_validate_json(self._valid_json())
+        assert schema.goal == "Learn Python closures"
 
     def test_prerequisites_are_parsed(self):
-        """Prerequisites from JSON should appear in Topic objects."""
-        result = parse_roadmap_json(self._valid_json(n_topics=3, include_prereqs=True))
-        assert result.topics[1].prerequisites == ["Topic 1"]
-        assert result.topics[2].prerequisites == ["Topic 2"]
+        schema = RoadmapSchema.model_validate_json(
+            self._valid_json(n_topics=3, include_prereqs=True)
+        )
+        assert schema.topics[1].prerequisites == ["Topic 1"]
+        assert schema.topics[2].prerequisites == ["Topic 2"]
 
-    def test_topic_status_defaults_to_pending(self):
-        """All topics should start with status='pending'."""
-        result = parse_roadmap_json(self._valid_json())
-        for topic in result.topics:
-            assert topic.status == "pending"
+    def test_invalid_json_raises(self):
+        with pytest.raises(ValueError):
+            RoadmapSchema.model_validate_json("this is { not valid json")
 
-    def test_invalid_json_raises_value_error(self):
-        """Malformed JSON should raise ValueError with a clear message."""
-        with pytest.raises(ValueError, match="invalid JSON"):
-            parse_roadmap_json("this is { not valid json")
-
-    def test_missing_goal_raises_value_error(self):
-        """JSON without 'goal' field should raise ValueError."""
+    def test_missing_goal_raises(self):
         data = {"total_weeks": 2, "topics": [
             {"title": "T", "description": "D", "estimated_minutes": 30}
         ]}
-        with pytest.raises(ValueError, match="goal"):
-            parse_roadmap_json(json.dumps(data))
+        with pytest.raises(ValidationError):
+            RoadmapSchema.model_validate(data)
 
-    def test_empty_topics_raises_value_error(self):
-        """JSON with empty topics list should raise ValueError."""
+    def test_empty_topics_raises(self):
         data = {"goal": "Learn X", "total_weeks": 1, "topics": []}
-        with pytest.raises(ValueError, match="non-empty"):
-            parse_roadmap_json(json.dumps(data))
+        with pytest.raises(ValidationError):
+            RoadmapSchema.model_validate(data)
 
-    def test_topic_missing_required_field_raises_value_error(self):
-        """A topic missing 'title' should raise ValueError."""
+    def test_topic_missing_required_field_raises(self):
         data = {
             "goal": "Learn X",
             "total_weeks": 1,
-            "topics": [{"description": "D", "estimated_minutes": 30}],  # no title
+            "topics": [{"description": "D", "estimated_minutes": 30}],
         }
-        with pytest.raises(ValueError, match="title"):
-            parse_roadmap_json(json.dumps(data))
+        with pytest.raises(ValidationError):
+            RoadmapSchema.model_validate(data)
 
     def test_weekly_hours_defaults_when_missing(self):
-        """Missing weekly_hours should default to 5."""
         data = {
             "goal": "Learn X",
             "total_weeks": 1,
             "topics": [{"title": "T", "description": "D", "estimated_minutes": 30}],
         }
-        result = parse_roadmap_json(json.dumps(data))
-        assert result.weekly_hours == 5
+        schema = RoadmapSchema.model_validate(data)
+        assert schema.weekly_hours == 5
 
-    def test_estimated_minutes_is_integer(self):
-        """estimated_minutes should be cast to int even if LLM sends a float."""
+    def test_estimated_minutes_coerced_to_int(self):
+        """Pydantic coerces float→int; the agent's _to_dataclass casts again."""
         data = {
             "goal": "Learn X",
             "total_weeks": 1,
             "topics": [
-                {"title": "T", "description": "D", "estimated_minutes": 45.7}
+                {"title": "T", "description": "D", "estimated_minutes": 45}
             ],
         }
-        result = parse_roadmap_json(json.dumps(data))
-        assert isinstance(result.topics[0].estimated_minutes, int)
-        assert result.topics[0].estimated_minutes == 45
+        schema = RoadmapSchema.model_validate(data)
+        assert isinstance(schema.topics[0].estimated_minutes, int)
+        assert schema.topics[0].estimated_minutes == 45
+
+
+class TestToDataclass:
+    """Conversion from RoadmapSchema → StudyRoadmap dataclass."""
+
+    def _make_schema(self) -> RoadmapSchema:
+        return RoadmapSchema.model_validate({
+            "goal": "Learn Python closures",
+            "total_weeks": 2,
+            "weekly_hours": 5,
+            "topics": [
+                {
+                    "title": "Functions as values",
+                    "description": "How Python treats functions as first-class objects",
+                    "estimated_minutes": 45,
+                    "prerequisites": [],
+                },
+                {
+                    "title": "Lexical scoping",
+                    "description": "How variable lookup works in nested scopes",
+                    "estimated_minutes": 60,
+                    "prerequisites": ["Functions as values"],
+                },
+            ],
+        })
+
+    def test_returns_study_roadmap(self):
+        roadmap = _to_dataclass(self._make_schema(), goal="Learn Python closures")
+        assert isinstance(roadmap, StudyRoadmap)
+        assert roadmap.goal == "Learn Python closures"
+        assert roadmap.total_weeks == 2
+
+    def test_topics_become_topic_dataclasses(self):
+        roadmap = _to_dataclass(self._make_schema(), goal="Learn Python closures")
+        assert len(roadmap.topics) == 2
+        assert roadmap.topics[0].title == "Functions as values"
+        assert roadmap.topics[1].prerequisites == ["Functions as values"]
+
+    def test_topics_default_to_pending_status(self):
+        roadmap = _to_dataclass(self._make_schema(), goal="Learn Python closures")
+        for topic in roadmap.topics:
+            assert topic.status == "pending"

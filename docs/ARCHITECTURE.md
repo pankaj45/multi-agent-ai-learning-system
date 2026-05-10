@@ -28,8 +28,8 @@ Accelerator multi-agent system.
          │                                                │
          ▼                                                ▼
 ┌──────────────────────────────────────────────────────────────┐
-│                      Ollama (localhost:11434)                 │
-│              qwen2.5:7b  |  qwen2.5-coder:32b                │
+│              LLM factory (src/llm/factory.py)                 │
+│   LLM_MODEL = ollama/<m>  |  anthropic/<m>  |  openai/<m>     │
 └──────────────────────────────────────────────────────────────┘
          │
          ▼
@@ -38,6 +38,37 @@ Accelerator multi-agent system.
 │         Full traces · Token counts · Latency per agent       │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## Why a backend-agnostic LLM layer
+
+Every LLM construction site routes through `src/llm/factory.py`:
+
+```python
+from llm.factory import build_llm
+from llm.schemas import RoadmapSchema
+
+llm = build_llm(temperature=0.1, structured_output=RoadmapSchema)
+roadmap_schema = llm.invoke(messages)  # returns a populated Pydantic instance
+```
+
+The factory reads one env var, `LLM_MODEL` (LiteLLM-style URI), and dispatches:
+
+| URI prefix | Backend | Extra env |
+|---|---|---|
+| `ollama/<model>` | `langchain_ollama.ChatOllama` | `OLLAMA_BASE_URL` |
+| `anthropic/<model>` | `langchain_anthropic.ChatAnthropic` | `ANTHROPIC_API_KEY` |
+| `openai/<model>` | `langchain_openai.ChatOpenAI` | `OPENAI_API_KEY` |
+
+Default: `ollama/qwen2.5:7b`. If `LLM_MODEL` is unset, the factory falls back to `ollama/${OLLAMA_MODEL}` to keep existing `.env` files working.
+
+Two important consequences:
+
+1. **No `format="json"` / "Return ONLY valid JSON" prompts.** The four agents that produced JSON now declare a Pydantic schema (`RoadmapSchema`, `QuestionsSchema`, `GradeSchema`, `CoachingSchema`) and `with_structured_output()` handles parsing portably. The Explainer (which uses tool calling) passes `tools=...` instead.
+2. **Env-var reads happen at call time.** Tests that mutate `LLM_MODEL` between agent imports and agent calls take effect — previously, agents captured `OLLAMA_MODEL` at module load.
+
+The CrewAI Study Buddy uses `build_crewai_llm()`, which passes `LLM_MODEL` straight through to `crewai.LLM` (CrewAI uses LiteLLM internally and speaks the same URI convention). The DeepEval judge in `tests/test_eval.py` wraps `build_llm(temperature=0.0)`.
 
 ---
 
